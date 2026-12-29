@@ -1,0 +1,75 @@
+services:
+  - type: web
+    name: allindiadb-api
+    runtime: python
+    plan: free
+    region: oregon
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --workers ${WEB_CONCURRENCY:-1} --timeout-keep-alive 75 --no-access-log
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      # ---------- storage (non-secret) ----------
+      - key: HF_S3_ENDPOINT
+        value: https://anandsinghsarkar.s3.hf.co
+      - key: HF_BUCKET_NAME
+        value: allindiadb
+      - key: HF_OBJECT_USERS
+        value: users_data.db
+      - key: HF_OBJECT_USERS1
+        value: users1_data.db
+      - key: HF_OBJECT_KEY
+        value: users_data.db
+      # ---------- secrets: Render dashboard > Environment me paste karo ----------
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: API_KEY
+        sync: false
+      # ---------- performance (defaults already tuned) ----------
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: S3_MAX_CONCURRENCY
+        value: "16"
+      - key: IO_THREADS
+        value: "32"
+      - key: PARALLEL_PAGE_WORKERS
+        value: "24"
+      - key: TASK_THREADS
+        value: "12"
+      - key: ALT_CHAIN_WORKERS
+        value: "8"
+      - key: PARQUET_WORKERS
+        value: "6"
+      - key: PARQUET_TASK_THREADS
+        value: "8"
+      - key: PAGE_CACHE_LIMIT
+        value: "20000"
+      - key: RESPONSE_CACHE_TTL
+        value: "300"
+      - key: PAGE_COALESCE_GAP
+        value: "8"
+      - key: PREFETCH_PAGES
+        value: "16"
+      - key: MAX_ALT_NODES
+        value: "12"
+      - key: MAX_RESOLVE_DEPTH
+        value: "3"
+      - key: PARQUET_MAX_ROW_GROUPS
+        value: "4"
+      - key: PREWARM_ON_START
+        value: "true"
+      # ---------- time budgets (seconds): keeps every endpoint bounded ----------
+      - key: SQLITE_BUDGET_SECONDS
+        value: "30"
+      - key: PARQUET_BUDGET_SECONDS
+        value: "35"
+      - key: LOOKUP_ALL_BUDGET_SECONDS
+        value: "40"
+      - key: MAX_INDEX_PAGES
+        value: "25"
+      - key: UNIVERSAL_EXPAND_SECONDS
+        value: "12"
