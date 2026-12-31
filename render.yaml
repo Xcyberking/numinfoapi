@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: allindiadb-api
+    name: indiandb
     runtime: python
     plan: free
     region: oregon
@@ -13,9 +13,9 @@ services:
         value: "3.12.7"
       # ---------- storage (non-secret) ----------
       - key: HF_S3_ENDPOINT
-        value: https://anandsinghsarkar.s3.hf.co
+        value: https://cybernothing.s3.hf.co
       - key: HF_BUCKET_NAME
-        value: allindiadb
+        value: indiandb
       - key: HF_OBJECT_USERS
         value: users_data.db
       - key: HF_OBJECT_USERS1
