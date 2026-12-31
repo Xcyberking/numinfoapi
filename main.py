@@ -1,29 +1,9 @@
-"""
-AllIndiaDB Bucket API  v5.1.0  (Render optimised)
-
-Read-only multi-source lookup API over a Hugging Face S3 bucket:
-  * SQLite databases  (676 GB / 769 GB)  -> direct 4 KB page range reads via B-tree walks
-  * Parquet indexes   (15 GB-25 GB each) -> footer metadata + row-group pruning
-
-What changed vs 4.0.0 (speed only, same routes / same response shape):
-  1. ONE shared boto3 client per process. v4 built a new client on every request
-     (client creation + TLS handshake ~ 200-900 ms each time).
-  2. Batched + coalesced page reads: several 4 KB pages are fetched in a single
-     ranged GET, and B-tree levels are fetched in parallel.
-  3. Row lookups resolve level-by-level in parallel (all rowids at once) instead
-     of one sequential root->leaf walk per rowid.
-  4. Parquet row-group pruning from column statistics. Only the row groups whose
-     [min,max] can contain the value are downloaded (usually 1 of ~300, per file)
-     and whole files are pre-filtered by their global key range.
-  5. TTL result cache (identical query = few ms), bigger page cache.
-  6. gzip response compression, orjson serialisation, pre-warmed caches at boot,
-     background keepalive to keep the S3 connection pool hot.
-"""
+# language: Python, file: main.py, runtime: Python 3.10+
+# deps: fastapi uvicorn boto3 s3fs pyarrow orjson python-dotenv
+# run: uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
 
 import os
 import re
-import json
-import gzip
 import time
 import threading
 import struct
@@ -32,8 +12,9 @@ import random
 import concurrent.futures
 from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 
-try:                                    # local runs read .env, Render uses real env vars
+try:
     from dotenv import load_dotenv
     load_dotenv()
 except Exception:
@@ -46,10 +27,10 @@ from fastapi import FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 
-try:                                    # orjson is optional, plain json still works
+try:
     import orjson
     from fastapi.responses import ORJSONResponse as _DefaultResponse
-except Exception:                       # pragma: no cover
+except Exception:
     _DefaultResponse = JSONResponse
 
 import logging
@@ -89,20 +70,13 @@ SQLITE_DATABASES = {
     "users_data.db": {
         "object_key": os.getenv("HF_OBJECT_USERS", "users_data.db"),
         "table": os.getenv("HF_TABLE_USERS", "users"),
-        "mobile_index": os.getenv("HF_IDX_MOBILE_USERS", "idx_mobile"),
-        "id_index": os.getenv("HF_IDX_ID_USERS", "idx_id"),
     },
     "users1_data.db": {
         "object_key": os.getenv("HF_OBJECT_USERS1", "users1_data.db"),
         "table": os.getenv("HF_TABLE_USERS1", "users"),
-        "mobile_index": os.getenv("HF_IDX_MOBILE_USERS1", "idx_mobile"),
-        "id_index": os.getenv("HF_IDX_ID_USERS1", "idx_id"),
     },
 }
 
-# `match_columns` = the exact columns that carry the key. v4 matched by a generic
-# name list, fell back to "every string column" and therefore decompressed all
-# 11 columns of a row group on every probe. Explicit is far faster.
 PARQUET_DATASETS = {
     "idx_aadhar": {
         "keys": [
@@ -132,12 +106,9 @@ PARQUET_DATASETS = {
     },
 }
 
-OBJECT_KEY = os.getenv("HF_OBJECT_KEY", SQLITE_DATABASES["users_data.db"]["object_key"])
-
-ALT_FIELD_NAMES = ("alternate", "alt_number", "alternate_number", "alt_mobile", "alt")
 ID_FIELD_NAMES = ("id", "aadhar", "aadhaar", "id_number", "aadhar_number", "aadhaar_number", "uid", "uidai", "uid_number")
 ID_COLUMN_CANDIDATES = {"id", "aadhar", "aadhaar", "id_number", "aadhar_number", "aadhaar_number", "uid", "uidai"}
-PHONE_FIELD_NAMES = ("mobile", "mobile_number", "phone", "phone_number", "number", "contact", "test_number")
+ALT_FIELD_NAMES = ("alternate", "alt_number", "alternate_number", "alt_mobile", "alt")
 
 MAX_RESOLVE_DEPTH = _env_int("MAX_RESOLVE_DEPTH", 3)
 MAX_INDEX_PAGES = _env_int("MAX_INDEX_PAGES", 25)
@@ -145,23 +116,16 @@ PREFETCH_LIMIT = _env_int("PREFETCH_PAGES", 16)
 PREFETCH_ENABLED = _env_bool("PREFETCH_ENABLED", True)
 SQLITE_BUDGET_SECONDS = _env_float("SQLITE_BUDGET_SECONDS", 30.0)
 MAX_ROWS_PER_LOOKUP = _env_int("MAX_ROWS_PER_LOOKUP", 200)
-# hard ceilings for chained resolution (alt-number -> alt-number) so one request
-# can never fan out into hundreds of lookups
 MAX_ALT_NODES = _env_int("MAX_ALT_NODES", 12)
 MAX_TOTAL_ROWS = _env_int("MAX_TOTAL_ROWS", 400)
 MAX_ROWIDS_PER_LOOKUP = _env_int("MAX_ROWIDS_PER_LOOKUP", 120)
-ID_ALT_ROWS = _env_int("ID_ALT_ROWS", 3)
-ID_ALT_NODES = _env_int("ID_ALT_NODES", 2)
 TASK_THREADS = _env_int("TASK_THREADS", 12)
 
 PAGE_SIZE = 4096
-# how many parallel page GETs / B-tree branches we allow
 LOOKUP_WORKERS = _env_int("PARALLEL_PAGE_WORKERS", 24)
 IO_THREADS = _env_int("IO_THREADS", 32)
-# pages kept in RAM (1 page = 4 KB) -> 20000 pages ≈ 80 MB
 PAGE_CACHE_LIMIT = _env_int("PAGE_CACHE_LIMIT", 20000)
 PAGE_CACHE_TTL = _env_int("PAGE_CACHE_TTL", 900)
-# contiguous pages fetched in a single GET (reduces round trips)
 PAGE_BATCH_MAX = _env_int("PAGE_BATCH_MAX", 32)
 PAGE_COALESCE_GAP = _env_int("PAGE_COALESCE_GAP", 4)
 
@@ -172,20 +136,9 @@ PARQUET_WORKERS = _env_int("PARQUET_WORKERS", 6)
 PARQUET_MAX_ROW_GROUPS = _env_int("PARQUET_MAX_ROW_GROUPS", 4)
 PARQUET_SCAN_UNINDEXED = _env_bool("PARQUET_SCAN_UNINDEXED", False)
 PARQUET_BUDGET_SECONDS = _env_float("PARQUET_BUDGET_SECONDS", 35.0)
-# Hard wall-clock cap for /db/lookup-all — whatever is done by then is returned
-# (partial results + a "timeout" entry for the slow sources). Keeps the endpoint
-# from ever hanging on a cold 15-25 GB parquet scan.
 LOOKUP_ALL_BUDGET_SECONDS = _env_float("LOOKUP_ALL_BUDGET_SECONDS", 40.0)
-# How much of a worker's budget the *graph expansion* (alt-chain / full resolve)
-# may eat. Primary records are cheap and must always come back, so expansion is
-# capped well below the worker deadline — otherwise a wide graph starves the
-# response and the caller gets an empty timeout instead of real rows.
 UNIVERSAL_EXPAND_SECONDS = _env_float("UNIVERSAL_EXPAND_SECONDS", 12.0)
 
-# ── v5.1: unified number/alt, aadhar-all, pincode & village lookup ──
-# Aadhar lookups must return *every* record that matches: the old 120-rowid /
-# 200-row ceilings silently cut families short, so this route gets its own,
-# much higher caps (still bounded, so one request can never run away).
 MAX_AADHAR_ROWIDS = _env_int("MAX_AADHAR_ROWIDS", 2000)
 MAX_AADHAR_ROWS = _env_int("MAX_AADHAR_ROWS", 2000)
 MAX_AADHAR_INDEX_PAGES = _env_int("MAX_AADHAR_INDEX_PAGES", 300)
@@ -193,7 +146,6 @@ AADHAR_BUDGET_SECONDS = _env_float("AADHAR_BUDGET_SECONDS", 60.0)
 MAX_AADHAR_NUMBER_LOOKUPS = _env_int("MAX_AADHAR_NUMBER_LOOKUPS", 50)
 MAX_AADHAR_PHONE_PARQUET_LOOKUPS = _env_int("MAX_AADHAR_PHONE_PARQUET_LOOKUPS", 10)
 
-# "all data" graph: number -> alt -> aadhar -> email (and back), capped by nodes/rows
 GRAPH_MAX_NODES = _env_int("GRAPH_MAX_NODES", 24)
 GRAPH_MAX_ROWS = _env_int("GRAPH_MAX_ROWS", 800)
 GRAPH_MAX_DEPTH = _env_int("GRAPH_MAX_DEPTH", 3)
@@ -209,7 +161,6 @@ VILLAGE_DATASETS = tuple(x.strip() for x in os.getenv(
     "VILLAGE_DATASETS", "idx_phone,idx_aadhar").split(",") if x.strip())
 VILLAGE_ROW_LIMIT = _env_int("VILLAGE_ROW_LIMIT", 100)
 VILLAGE_MAX_ROW_GROUPS = _env_int("VILLAGE_MAX_ROW_GROUPS", 12)
-# address column is ~40 MB per row group, so only a few of those per request
 VILLAGE_ADDRESS_ROW_GROUPS = _env_int("VILLAGE_ADDRESS_ROW_GROUPS", 1)
 VILLAGE_BUDGET_SECONDS = _env_float("VILLAGE_BUDGET_SECONDS", 45.0)
 
@@ -218,7 +169,6 @@ PARQUET_COLUMNS = os.getenv("PARQUET_COLUMNS", "all").strip().lower()
 
 RESULT_CACHE_TTL = _env_int("RESPONSE_CACHE_TTL", 300)
 RESULT_CACHE_LIMIT = _env_int("RESPONSE_CACHE_LIMIT", 4096)
-
 KEEPALIVE_INTERVAL = _env_int("KEEPALIVE_INTERVAL_SECONDS", 240)
 PREWARM_ON_START = _env_bool("PREWARM_ON_START", True)
 
@@ -229,12 +179,6 @@ _S3_CLIENT_LOCK = threading.Lock()
 
 
 def s3_client():
-    """One long-lived client per worker process.
-
-    v4 called this per request: every call built a new botocore session, resolver
-    and connection pool (measured 0.4-0.9 s on a cold request). Reusing it keeps
-    TLS connections alive between page reads.
-    """
     global _S3_CLIENT
     if _S3_CLIENT is not None:
         return _S3_CLIENT
@@ -260,31 +204,12 @@ def s3_client():
     return _S3_CLIENT
 
 
-# The bucket starts resetting connections when one IP opens too many at once, so
-# every ranged read goes through a bounded semaphore.
 _S3_READ_SEM = threading.BoundedSemaphore(_env_int("S3_MAX_CONCURRENCY", 16))
-
-# dedicated pools: never spawn a pool per request
-_IO_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=IO_THREADS,
-                                                 thread_name_prefix="io")
-_PARQUET_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=PARQUET_WORKERS,
-                                                      thread_name_prefix="parquet")
-# request-level work (one task per db/dataset/branch) lives in its own pool.
-# Submitting those to _IO_POOL made a worker wait for page reads that could never
-# start (all IO threads were busy waiting) -> /db/lookup-alt hung until the client
-# timed out. Separate pools keep the dependency graph acyclic.
-_TASK_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=TASK_THREADS,
-                                                   thread_name_prefix="task")
-# alt-chain expansion runs *inside* _TASK_POOL workers and then fans out more
-# lookups. Submitting those to _TASK_POOL again is the classic self-starvation
-# deadlock (worker waits on children that need the worker's own thread) — that is
-# what made /db/lookup-alt and /db/lookup-all hang forever. Own pool, no cycles.
+_IO_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=IO_THREADS, thread_name_prefix="io")
+_PARQUET_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=PARQUET_WORKERS, thread_name_prefix="parquet")
+_TASK_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=TASK_THREADS, thread_name_prefix="task")
 ALT_CHAIN_WORKERS = _env_int("ALT_CHAIN_WORKERS", 8)
-_ALT_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=ALT_CHAIN_WORKERS,
-                                                  thread_name_prefix="alt")
-# file-level parquet searches are tasks too: they fan out row-group reads into
-# _PARQUET_POOL. Sharing one pool for both deadlocked (every worker waiting on a
-# row-group read that had no free thread), so they get their own pool.
+_ALT_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=ALT_CHAIN_WORKERS, thread_name_prefix="alt")
 _PARQUET_TASK_POOL = concurrent.futures.ThreadPoolExecutor(
     max_workers=_env_int("PARQUET_TASK_THREADS", 8), thread_name_prefix="pq-task")
 
@@ -312,11 +237,6 @@ def _deadline_hit(stats: dict | None) -> bool:
 
 
 def _remaining_seconds(stats: dict | None, floor: float = 1.0) -> float:
-    """Seconds left before this worker's deadline (never below `floor`).
-
-    Each fan-out level must use the *remaining* budget, otherwise every level
-    gets a fresh full timeout and the worker blows way past its own deadline.
-    """
     if not stats:
         return floor
     deadline = stats.get("_deadline")
@@ -384,12 +304,6 @@ def _sqlite_record(payload: bytes):
 
 
 def _read_remote_range(client, object_key: str, start: int, length: int, attempts: int = 5) -> bytes:
-    """One ranged GET, retried.
-
-    The bucket drops connections under load ("Connection was closed before we
-    received a valid response"), which used to fail the whole lookup. Retrying with
-    a short backoff keeps a blip from turning into an empty answer.
-    """
     last_error = None
     for attempt in range(attempts):
         try:
@@ -412,22 +326,19 @@ def _read_remote_range(client, object_key: str, start: int, length: int, attempt
             if len(data) != length:
                 raise ValueError(f"Short range read: expected {length}, received {len(data)}")
             return data
-        except Exception as exc:  # noqa: BLE001 - retry every transport error
+        except Exception as exc:
             last_error = exc
             if attempt < attempts - 1:
-                # connection resets under load need a real pause, not 150 ms
                 time.sleep(min(6.0, 0.4 * (2 ** attempt)) + random.uniform(0, 0.25))
     raise last_error
 
 
-# ── page cache (bytes accounted, LRU) ──
 _PAGE_CACHE: "OrderedDict[tuple[str, int], tuple[float, bytes]]" = OrderedDict()
 _PAGE_CACHE_BYTES = 0
 _PAGE_CACHE_LOCK = threading.Lock()
 
 
 def _page_cache_get(object_key: str, page_number: int):
-    global _PAGE_CACHE_LOCK
     now = time.monotonic()
     key = (object_key, page_number)
     with _PAGE_CACHE_LOCK:
@@ -461,11 +372,6 @@ def _page_cache_put(object_key: str, pages: dict, fetched_at: float | None = Non
 
 
 def _fetch_pages(client, object_key: str, page_numbers, stats: dict | None = None) -> dict:
-    """Fetch SQLite pages with cache lookups, coalescing and parallel range GETs.
-
-    Contiguous (or near-contiguous) pages go out as one ranged GET, which cuts the
-    number of round trips dramatically on a bucket with ~50-300 ms latency.
-    """
     wanted = [p for p in dict.fromkeys(page_numbers) if isinstance(p, int) and p >= 1]
     out = {}
     missing = []
@@ -519,13 +425,6 @@ _INFLIGHT_LOCK = threading.Lock()
 
 
 def _prefetch_pages(client, object_key: str, page_numbers):
-    """Warm the page cache with the next B-tree level while the current one is parsed.
-
-    A depth-5 walk costs 5 round trips (~50-300 ms each). The children of the page
-    we are looking at are almost always the pages needed one step later, so they
-    are fetched in the background right away and are usually already cached by the
-    time the walk descends.
-    """
     wanted = [p for p in dict.fromkeys(page_numbers) if isinstance(p, int) and p >= 1]
     wanted = [p for p in wanted if _page_cache_get(object_key, p) is None][:PREFETCH_LIMIT]
     if not wanted:
@@ -599,11 +498,6 @@ _UNPARSED_KEY = object()
 
 def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, target: str,
                                     max_pages: int | None = None, stats: dict | None = None):
-    """Walk an index B-tree. Each level is one batched fetch instead of N reads.
-
-    Handles duplicate keys across both interior separator cells and sibling
-    leaves so no matching rowid (e.g. multiple records sharing one Aadhar) is dropped.
-    """
     max_pages = max_pages or MAX_INDEX_PAGES
     results = []
     pages_walked = 0
@@ -629,7 +523,7 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
             if page is None:
                 continue
             page_type = page[0]
-            if page_type == 0x0A:                       # leaf
+            if page_type == 0x0A:
                 count = int.from_bytes(page[3:5], "big")
                 for i in range(count):
                     offset = int.from_bytes(page[8 + 2 * i:10 + 2 * i], "big")
@@ -640,8 +534,12 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
                     if not values:
                         continue
                     key = values[0]
-                    if _remote_key_compare(key, target) == 0 and isinstance(values[-1], int):
-                        results.append(values[-1])
+                    if _remote_key_compare(key, target) == 0:
+                        # index entry: [key..., rowid] — rowid last int
+                        for v in reversed(values):
+                            if isinstance(v, int):
+                                results.append(v)
+                                break
                 continue
             if page_type != 0x02:
                 raise ValueError(f"Unexpected index page type: {page_type}")
@@ -657,10 +555,11 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
                     vals = _sqlite_record(page[pos:pos + payload_size])
                     if vals:
                         sep_key = vals[0]
-                        # Interior index cells in SQLite are real index entries;
-                        # capture matching rowids sitting directly on the separator.
-                        if _remote_key_compare(sep_key, target) == 0 and isinstance(vals[-1], int):
-                            results.append(vals[-1])
+                        if _remote_key_compare(sep_key, target) == 0:
+                            for v in reversed(vals):
+                                if isinstance(v, int):
+                                    results.append(v)
+                                    break
                 children.append((child, sep_key))
             children.append((right_child, _UNPARSED_KEY))
             if PREFETCH_ENABLED and len(children) <= 32:
@@ -668,7 +567,6 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
             for i, (child, sep_key) in enumerate(children):
                 child_lo = lo if i == 0 else children[i - 1][1]
                 child_hi = hi if i == count else sep_key
-                # Strict inequalities keep duplicate keys on BOTH sides of a separator.
                 if child_lo is not _UNPARSED_KEY and _remote_key_compare(child_lo, target) > 0:
                     continue
                 if child_hi is not _UNPARSED_KEY and _remote_key_compare(child_hi, target) < 0:
@@ -707,7 +605,6 @@ def _remote_read_overflow_record(client, object_key: str, page, pos, payload_siz
 
 
 def _resolve_overflow_batch(client, object_key: str, requests, stats: dict | None = None):
-    """Resolve every overflow chain of one level in parallel (batched reads)."""
     states = []
     for rowid, page, pos, payload_size, usable in requests:
         local_size = (usable - 35)
@@ -748,7 +645,6 @@ def _resolve_overflow_batch(client, object_key: str, requests, stats: dict | Non
 
 def _remote_table_lookup_by_rowid(client, object_key: str, root_page: int, target_rowid: int,
                                   max_pages: int = 64, stats: dict | None = None):
-    """Single-rowid lookup (kept for compatibility / fallbacks)."""
     page_numbers = [root_page]
     for _ in range(max_pages):
         page = _remote_sqlite_page(client, object_key, page_numbers[-1], stats)
@@ -796,19 +692,12 @@ def _remote_table_lookup_by_rowid(client, object_key: str, root_page: int, targe
 
 def _remote_table_lookup_many(client, object_key: str, root_page: int, rowids,
                               stats: dict | None = None):
-    """Resolve many rowids at once, level by level, in parallel.
-
-    v4 opened a thread per rowid and each thread walked root->leaf independently:
-    N rows = N * depth sequential-ish round trips. Here every level is a single
-    batched fetch for all pending rowids.
-    """
     rowids = [r for r in dict.fromkeys(rowids) if isinstance(r, int)]
     if not rowids:
         return {}
     results: dict = {}
     overflow_requests = []
     pending = {root_page: rowids}
-    usable_by_page = {}
 
     for _ in range(64):
         if not pending or _deadline_hit(stats):
@@ -821,7 +710,6 @@ def _remote_table_lookup_many(client, object_key: str, root_page: int, rowids,
                 continue
             page_type = page[0]
             usable = PAGE_SIZE - page[20]
-            usable_by_page[page_number] = usable
             if page_type == 0x0D:
                 count = int.from_bytes(page[3:5], "big")
                 offsets = []
@@ -990,6 +878,102 @@ def _extract_id_value(row: dict) -> tuple[str | None, str | None]:
     return None, None
 
 
+# ── helpers (defined early so later functions can reference them) ──
+def _digits(value):
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return re.sub(r"\D", "", str(value))
+
+
+def _norm_key(name) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+
+
+_ID_KEY_NORM = {
+    "id", "aadhar", "aadhaar", "idnumber", "aadharnumber", "aadhaarnumber",
+    "uid", "uidai", "uidnumber", "aadharno", "aadhaarno",
+}
+
+
+def _row_id_values(row: dict):
+    out = []
+    for key, value in row.items():
+        if key.startswith("_"):
+            continue
+        if value is None:
+            continue
+        if _norm_key(key) in _ID_KEY_NORM:
+            if isinstance(value, float) and value.is_integer():
+                digits = str(int(value))
+            else:
+                digits = re.sub(r"\D", "", str(value))
+            if digits:
+                out.append(digits)
+    return out
+
+
+def _row_identity(row: dict):
+    return (str(row.get("source_db") or row.get("source_dataset") or ""),
+            _digits(row.get("mobile") or row.get("phoneNumber") or ""),
+            _digits(row.get("alt") or row.get("otherNumber") or ""),
+            _digits(row.get("id") or row.get("aadhar") or row.get("aadharNumber") or ""),
+            str(row.get("name") or row.get("Name") or "").strip().lower(),
+            str(row.get("email") or row.get("Email") or "").strip().lower(),
+            str(row.get("address") or row.get("Address") or "").strip().lower())
+
+
+def _aadhar_row_key(row: dict):
+    return (_digits(row.get("phoneNumber") or row.get("mobile") or ""),
+            _digits(row.get("aadharNumber") or row.get("id") or row.get("aadhar") or ""),
+            str(row.get("name") or row.get("Name") or "").strip().lower(),
+            str(row.get("email") or row.get("Email") or "").strip().lower(),
+            str(row.get("address") or row.get("Address") or "").strip().lower())
+
+
+def _match_labels(row: dict, value: str):
+    digits = _digits(value)
+    low = str(value).strip().lower()
+    labels = []
+    if digits:
+        if _digits(row.get("mobile") or "") == digits:
+            labels.append("mobile")
+        alt = _extract_alternate_number(row)
+        if alt and alt == digits:
+            labels.append("alt")
+        if any(v == digits for v in _row_id_values(row)):
+            labels.append("aadhar")
+    email = str(row.get("email") or "").strip().lower()
+    if email and email == low:
+        labels.append("email")
+    return labels
+
+
+def _annotate_match(rows: list, target: str, overwrite: bool = True):
+    digits = _digits(target)
+    low = str(target).strip().lower()
+    for row in rows:
+        labels = _match_labels(row, target)
+        if overwrite or not row.get("matched_by"):
+            row["matched_by"] = ",".join(labels) if labels else "related"
+    return rows
+
+
+def _next_values(row: dict):
+    out = []
+    alt = _extract_alternate_number(row)
+    if alt:
+        out.append(("value", alt))
+    mobile = _digits(row.get("mobile") or "")
+    if mobile:
+        out.append(("value", mobile))
+    for digits in _row_id_values(row):
+        out.append(("id", digits))
+    email = str(row.get("email") or "").strip().lower()
+    if email and "@" in email:
+        out.append(("email", email))
+    return out
+
+
 # ── DB CONTEXT CACHE ──
 _DB_CONTEXT_CACHE = {}
 _DB_CONTEXT_LOCK = threading.Lock()
@@ -1013,21 +997,32 @@ def _db_context(client, db_name: str, db_config: dict):
     objects = _remote_schema_objects(client, object_key)
     table_name = db_config["table"]
     table_obj = next((o for o in objects if o["type"] == "table" and o["name"] == table_name), None)
+    if not table_obj:
+        table_obj = next((o for o in objects if o["type"] == "table"), None)
     if not table_obj or not isinstance(table_obj.get("root_page"), int) or table_obj["root_page"] < 2:
         raise ValueError(f"{db_name}: table '{table_name}' not found")
+    actual_table = table_obj["name"]
     index_obj = next((o for o in objects if o["type"] == "index"
-                      and o["name"] == db_config["mobile_index"] and o["table_name"] == table_name), None)
+                      and o["name"] == db_config.get("mobile_index") and o["table_name"] == actual_table), None)
     column_names = _parse_column_names(table_obj.get("sql") or "")
     alt_indexes = []
-    for col_lower, obj in _find_all_indexes_for_table(objects, table_name):
+    for col_lower, obj in _find_all_indexes_for_table(objects, actual_table):
         if col_lower in {c.lower() for c in ALT_FIELD_NAMES}:
             alt_indexes.append((col_lower, obj))
+    id_indexes = []
+    for c in column_names:
+        if c.lower() in ID_COLUMN_CANDIDATES:
+            idx = _find_index_for_column(objects, actual_table, c)
+            if idx and isinstance(idx.get("root_page"), int) and idx["root_page"] >= 2:
+                id_indexes.append((c, int(idx["root_page"])))
     return {
         "object_key": object_key, "objects": objects,
         "table_obj": table_obj, "index_obj": index_obj,
+        "table_name": actual_table,
         "table_root": int(table_obj["root_page"]),
         "index_root": int(index_obj["root_page"]) if index_obj and isinstance(index_obj.get("root_page"), int) and index_obj["root_page"] >= 2 else None,
         "column_names": column_names, "alt_indexes": alt_indexes,
+        "id_indexes": id_indexes,
         "db_name": db_name,
     }
 
@@ -1074,16 +1069,32 @@ def _lookup_by_id_in_db_ctx(client, ctx: dict, target: str, stats: dict,
     column_names = ctx["column_names"]
     objects = ctx["objects"]
     table_obj = ctx["table_obj"]
+    table_name = ctx.get("table_name") or "users"
     source_meta = {"source_db": ctx["db_name"], "source_type": "sqlite"}
     rows = []
-    id_columns = [c for c in column_names if c.lower() in ID_COLUMN_CANDIDATES]
-    for id_col in id_columns:
-        idx = _find_index_for_column(objects, "users", id_col)
+
+    # configured id_indexes pehle
+    for col, root in ctx.get("id_indexes", []):
+        rows.extend(_lookup_rows_by_index(
+            client, object_key, root, table_root,
+            column_names, target, stats, source_meta,
+            max_rowids=max_rowids, max_pages=max_pages, max_rows=max_rows))
+        if max_rows and len(rows) >= max_rows:
+            stats["rows_capped"] = True
+            return rows
+
+    # fallback: table columns se dhundo
+    for id_col in [c for c in column_names if c.lower() in ID_COLUMN_CANDIDATES]:
+        idx = _find_index_for_column(objects, table_name, id_col)
         if idx and isinstance(idx.get("root_page"), int) and idx["root_page"] >= 2:
-            rows.extend(_lookup_rows_by_index(
-                client, object_key, int(idx["root_page"]), table_root,
-                column_names, target, stats, source_meta,
-                max_rowids=max_rowids, max_pages=max_pages, max_rows=max_rows))
+            if not any(c == id_col for c, _ in ctx.get("id_indexes", [])):
+                rows.extend(_lookup_rows_by_index(
+                    client, object_key, int(idx["root_page"]), table_root,
+                    column_names, target, stats, source_meta,
+                    max_rowids=max_rowids, max_pages=max_pages, max_rows=max_rows))
+                if max_rows and len(rows) >= max_rows:
+                    stats["rows_capped"] = True
+                    return rows
         else:
             table_sql = (table_obj.get("sql") or "").lower()
             if re.search(r'\b' + re.escape(id_col.lower()) + r'\b\s+integer\s+primary\s+key', table_sql) and target.isdigit():
@@ -1093,17 +1104,13 @@ def _lookup_by_id_in_db_ctx(client, ctx: dict, target: str, stats: dict,
                     r["formatted_address"] = _fmt_address(r.get("address"))
                     r.update(source_meta)
                     rows.append(r)
-        if max_rows and len(rows) >= max_rows:
-            if stats is not None:
-                stats["rows_capped"] = True
-            break
     return rows
 
 
 def _lookup_by_email_in_ctx(client, ctx: dict, target: str, stats: dict,
                             max_rowids: int | None = None, max_rows: int | None = None):
-    """SQLite `email` index lookup (idx_email exists on both users tables)."""
-    idx = _find_index_for_column(ctx["objects"], "users", "email")
+    table_name = ctx.get("table_name") or "users"
+    idx = _find_index_for_column(ctx["objects"], table_name, "email")
     if not idx or not isinstance(idx.get("root_page"), int) or idx["root_page"] < 2:
         return []
     return _lookup_rows_by_index(
@@ -1124,7 +1131,6 @@ def _primary_only_in_ctx(client, ctx: dict, target: str, stats: dict):
 
 
 def _rows_for_target(client, ctx: dict, target: str, stats: dict):
-    """Primary rows + every alt-index hit for one value, de-duplicated and capped."""
     rows = _primary_only_in_ctx(client, ctx, target, stats)
     for _col, obj in ctx["alt_indexes"]:
         if _deadline_hit(stats):
@@ -1153,12 +1159,6 @@ def _rows_for_target(client, ctx: dict, target: str, stats: dict):
 def _alt_chain_in_ctx(client, ctx: dict, target: str, stats: dict,
                       depth: int = 0, visited: set | None = None,
                       max_nodes: int | None = None, max_depth: int | None = None):
-    """Breadth-first alt-number resolution with hard node/time ceilings.
-
-    The v5 draft recursed from inside pool workers, so a worker waited on children
-    that needed the very same pool: /db/lookup-alt never returned. Now each level is
-    fanned out once from the calling thread and its results feed the next level.
-    """
     visited = visited if visited is not None else set()
     max_nodes = MAX_ALT_NODES if max_nodes is None else max_nodes
     max_depth = MAX_RESOLVE_DEPTH if max_depth is None else max_depth
@@ -1212,7 +1212,6 @@ def _alt_chain_in_ctx(client, ctx: dict, target: str, stats: dict,
                     budget["rows"] -= len(found)
                     next_level.extend(found)
         except concurrent.futures.TimeoutError:
-            # never let one slow branch hold the whole response hostage
             stats["truncated"] = True
             for pending, (row, _alt) in futures.items():
                 if pending.done():
@@ -1277,100 +1276,7 @@ def _full_resolve_in_ctx(client, ctx: dict, target: str, stats: dict,
     return rows
 
 
-# ─────────────── v5.1: match helpers + unified "all data" graph ───────────────
-_ID_KEY_NORM = {
-    "id", "aadhar", "aadhaar", "idnumber", "aadharnumber", "aadhaarnumber",
-    "uid", "uidai", "uidnumber", "aadharno", "aadhaarno", "aadharnumber",
-}
-
-
-def _norm_key(name) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
-
-
-def _row_id_values(row: dict):
-    """Every aadhar/id-like value of a row (handles id, aadhar and aadharNumber)."""
-    out = []
-    for key, value in row.items():
-        if key.startswith("_"):
-            continue
-        if value is None:
-            continue
-        if _norm_key(key) in _ID_KEY_NORM:
-            if isinstance(value, float) and value.is_integer():
-                digits = str(int(value))
-            else:
-                digits = re.sub(r"\D", "", str(value))
-            if digits:
-                out.append(digits)
-    return out
-
-
-def _annotate_match(rows: list, target: str, overwrite: bool = True):
-    """Tell the caller *why* a row matched: mobile / alt / aadhar / email / related."""
-    digits = _digits(target)
-    low = str(target).strip().lower()
-    for row in rows:
-        labels = []
-        if digits:
-            if _digits(row.get("mobile") or "") == digits:
-                labels.append("mobile")
-            alt = _extract_alternate_number(row)
-            if alt and alt == digits:
-                labels.append("alt")
-            if any(v == digits for v in _row_id_values(row)):
-                labels.append("aadhar")
-        email = str(row.get("email") or "").strip().lower()
-        if email and email == low:
-            labels.append("email")
-        if overwrite or not row.get("matched_by"):
-            row["matched_by"] = ",".join(labels) if labels else "related"
-    return rows
-
-
-def _row_identity(row: dict):
-    return (str(row.get("source_db") or row.get("source_dataset") or ""),
-            _digits(row.get("mobile") or row.get("phoneNumber") or ""),
-            _digits(row.get("alt") or row.get("otherNumber") or ""),
-            _digits(row.get("id") or row.get("aadhar") or row.get("aadharNumber") or ""),
-            str(row.get("name") or row.get("Name") or "").strip().lower(),
-            str(row.get("email") or row.get("Email") or "").strip().lower(),
-            str(row.get("address") or row.get("Address") or "").strip().lower())
-
-
-def _aadhar_row_key(row: dict):
-    """Cross-source dedup key for Aadhar-only results (collapses SQLite/Parquet dupes)."""
-    return (_digits(row.get("phoneNumber") or row.get("mobile") or ""),
-            _digits(row.get("aadharNumber") or row.get("id") or row.get("aadhar") or ""),
-            str(row.get("name") or row.get("Name") or "").strip().lower(),
-            str(row.get("email") or row.get("Email") or "").strip().lower(),
-            str(row.get("address") or row.get("Address") or "").strip().lower())
-
-
-def _next_values(row: dict):
-    """Values reachable from one row: alt number, mobile, aadhar/id, email."""
-    out = []
-    alt = _extract_alternate_number(row)
-    if alt:
-        out.append(("value", alt))
-    mobile = _digits(row.get("mobile") or "")
-    if mobile:
-        out.append(("value", mobile))
-    for digits in _row_id_values(row):
-        out.append(("id", digits))
-    email = str(row.get("email") or "").strip().lower()
-    if email and "@" in email:
-        out.append(("email", email))
-    return out
-
-
 def _full_graph_in_ctx(client, ctx: dict, target: str, stats: dict):
-    """/db/lookup-all ka dimaag: ek value se poora graph.
-
-    number/alt -> us record ka alt, mobile, aadhar/id -> us aadhar ke saare
-    records -> unke alt/mobile/aadhar -> email ... sab ek hi flat list me,
-    har row par `matched_value` + `matched_by` + `match_depth`.
-    """
     target = str(target or "").strip()
     if not target:
         return []
@@ -1383,7 +1289,6 @@ def _full_graph_in_ctx(client, ctx: dict, target: str, stats: dict):
     else:
         queue = [("value", target, 0)]
         if target.isdigit() and 6 <= len(target) <= 20:
-            # the same digits can also be an aadhar/id — always try both
             queue.append(("id", target, 0))
 
     while queue and budget["nodes"] > 0 and budget["rows"] > 0:
@@ -1406,7 +1311,7 @@ def _full_graph_in_ctx(client, ctx: dict, target: str, stats: dict):
                     max_rows=MAX_AADHAR_ROWS)
             else:
                 rows = _rows_for_target(client, ctx, value, stats)
-        except Exception as exc:                       # noqa: BLE001
+        except Exception as exc:
             stats.setdefault("errors", []).append({"value": value, "error": str(exc)[:200]})
             continue
         fresh = []
@@ -1439,27 +1344,8 @@ def _full_graph_in_ctx(client, ctx: dict, target: str, stats: dict):
     return out
 
 
-def _match_labels(row: dict, value: str):
-    digits = _digits(value)
-    low = str(value).strip().lower()
-    labels = []
-    if digits:
-        if _digits(row.get("mobile") or "") == digits:
-            labels.append("mobile")
-        alt = _extract_alternate_number(row)
-        if alt and alt == digits:
-            labels.append("alt")
-        if any(v == digits for v in _row_id_values(row)):
-            labels.append("aadhar")
-    email = str(row.get("email") or "").strip().lower()
-    if email and email == low:
-        labels.append("email")
-    return labels
-
-
-# ─────────────────────── SQLITE PARALLEL EXECUTOR ──
+# ─────────────────────── WORKERS ──
 def _worker_primary(client, db_name, cfg, target):
-    """Unified number + alt + alt-only lookup: mobile and every alt index + alt chain."""
     ctx = _db_context_cached(client, db_name, cfg)
     stats = _new_stats(db_name, "number_alt_unified")
     rows = _alt_chain_in_ctx(client, ctx, target, stats)
@@ -1467,7 +1353,6 @@ def _worker_primary(client, db_name, cfg, target):
 
 
 def _worker_email(client, db_name, cfg, target):
-    """SQLite email index (idx_email) — email se bhi record nikalta hai."""
     ctx = _db_context_cached(client, db_name, cfg)
     stats = _new_stats(db_name, "email")
     rows = _lookup_by_email_in_ctx(client, ctx, target, stats)
@@ -1475,8 +1360,6 @@ def _worker_email(client, db_name, cfg, target):
 
 
 def _worker_aadhar_strict(client, db_name, cfg, target):
-    """v5.1: "jitna bhi us aadhar se match kare, sab" — purane 120-rowid / 200-row
-    caps hata diye; ab MAX_AADHAR_* tak sab records aate hain."""
     ctx = _db_context_cached(client, db_name, cfg)
     stats = _new_stats(db_name, "aadhar_strict")
     stats["_deadline"] = time.monotonic() + max(SQLITE_BUDGET_SECONDS, AADHAR_BUDGET_SECONDS)
@@ -1498,7 +1381,6 @@ def _worker_full(client, db_name, cfg, target):
 
 
 def _universal_sqlite_worker(client, db_name: str, db_config: dict, target: str):
-    """lookup-all ka SQLite part: number/alt/aadhar/email — poora graph."""
     ctx = _db_context_cached(client, db_name, db_config)
     stats = _new_stats(db_name, "universal")
     stats["_deadline"] = time.monotonic() + max(SQLITE_BUDGET_SECONDS, GRAPH_BUDGET_SECONDS)
@@ -1538,7 +1420,7 @@ def _run_sqlite_workers(client, worker_fn, target):
 # ─────────────────────────── PARQUET ───────────────────────────
 _S3FS_INSTANCE = None
 _S3FS_LOCK = threading.Lock()
-_PARQUET_META_CACHE: "OrderedDict[str, tuple[float, object, object]]" = OrderedDict()
+_PARQUET_META_CACHE: "OrderedDict[str, tuple[float, object]]" = OrderedDict()
 _PARQUET_META_LOCK = threading.Lock()
 
 
@@ -1564,7 +1446,6 @@ def _s3fs_filesystem():
 
 
 def _parquet_meta(fs, object_key: str):
-    """Footer metadata, cached. 0.4-0.5 MB per file, reused across requests."""
     now = time.monotonic()
     with _PARQUET_META_LOCK:
         cached = _PARQUET_META_CACHE.get(object_key)
@@ -1578,7 +1459,7 @@ def _parquet_meta(fs, object_key: str):
             with fs.open(f"{BUCKET_NAME}/{object_key}", "rb") as handle:
                 meta = pq.ParquetFile(handle).metadata
             break
-        except Exception as exc:  # noqa: BLE001 - transient socket errors
+        except Exception as exc:
             last_error = exc
             if attempt < 3:
                 time.sleep(0.2 * (2 ** attempt))
@@ -1597,7 +1478,6 @@ def _schema_names(meta):
 
 
 def _stat_range(raw):
-    """Return (min, max) as comparable python values, or None when unusable."""
     try:
         low, high = raw.min, raw.max
     except Exception:
@@ -1613,21 +1493,7 @@ def _stat_range(raw):
     return low, high
 
 
-def _digits(value):
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return re.sub(r"\D", "", str(value))
-
-
 def _overlaps(low, high, target: str) -> bool:
-    """Conservative check: could an exact match of `target` live inside [low, high]?
-
-    Returns True (keep the row group) unless we are certain it cannot. Strings in
-    these files are sometimes whitespace padded, so the padded variants are tested
-    too; numeric columns are compared numerically. Anything unexpected keeps the
-    row group — a wrong prune would hide a real record, which is worse than a slow
-    lookup.
-    """
     try:
         if isinstance(low, (int, float)) and isinstance(high, (int, float)):
             if target.isdigit():
@@ -1641,8 +1507,6 @@ def _overlaps(low, high, target: str) -> bool:
             variants.add(target + pad)
         if any(low_s <= variant <= high_s for variant in variants):
             return True
-        # pure-digit data: compare numerically (string and numeric order agree for
-        # equal-length digit strings, which is how these files are partitioned)
         if target.isdigit():
             low_digits, high_digits = _digits(low_s), _digits(high_s)
             if (low_digits and high_digits
@@ -1663,7 +1527,7 @@ def _candidate_row_groups(meta, columns, target):
         if real is not None:
             indexes.append(names.index(real))
     if not indexes:
-        return None, names                       # unknown schema -> scan everything
+        return None, names
     candidates = []
     for rg_index in range(meta.num_row_groups):
         row_group = meta.row_group(rg_index)
@@ -1686,7 +1550,6 @@ def _candidate_row_groups(meta, columns, target):
 
 
 def _row_matches(value, target: str, target_digits: str) -> bool:
-    """Exact match after trimming, case folding, and digit normalization."""
     if value is None:
         return False
     if isinstance(value, float) and value.is_integer():
@@ -1713,26 +1576,7 @@ def _row_group_bytes(meta, rg_index: int) -> int:
     return total
 
 
-def _scan_row_group(fs, object_key: str, rg_index: int, match_columns, target: str):
-    """Read one row group and keep rows whose key column matches.
-
-    By default the whole row group is read so the caller gets complete records
-    (v4 behaviour). With PARQUET_COLUMNS=key only the key columns are read, which
-    is much lighter but returns partial rows.
-    """
-    import pyarrow.parquet as pq
-    path = f"{BUCKET_NAME}/{object_key}"
-    target_digits = _digits(target) if target else ""
-    columns = None if PARQUET_COLUMNS == "all" else match_columns
-    with fs.open(path, "rb") as handle:
-        table = pq.ParquetFile(handle).read_row_group(rg_index, columns=columns, use_threads=True)
-    rows = table.to_pylist()
-    return [row for row in rows
-            if any(_row_matches(row.get(column), target, target_digits) for column in match_columns)]
-
-
 def _probe_row_group(fs, object_key: str, rg_index: int, match_columns, target: str):
-    """Cheap pass: read only the key columns and return matching row positions."""
     import pyarrow.parquet as pq
     path = f"{BUCKET_NAME}/{object_key}"
     target_digits = _digits(target) if target else ""
@@ -1752,13 +1596,6 @@ def _probe_row_group(fs, object_key: str, rg_index: int, match_columns, target: 
 
 
 def _read_rows_at(fs, object_key: str, rg_index: int, positions, deadline=None):
-    """Second pass: full record for the rows found by the cheap probe.
-
-    Streams the row group in batches instead of materialising the whole table.
-    A 60 MB row group expands to a few hundred MB of Python objects — that is an
-    instant OOM on a 512 MB instance — and reading it whole costs 20-40 s. Here we
-    stop as soon as the last wanted row has been seen.
-    """
     import pyarrow.parquet as pq
     path = f"{BUCKET_NAME}/{object_key}"
     wanted = sorted({int(p) for p in positions if int(p) >= 0})
@@ -1789,7 +1626,6 @@ def _read_rows_at(fs, object_key: str, rg_index: int, positions, deadline=None):
 
 
 def _search_parquet_file(fs, object_key: str, target: str, columns, prune_columns=None):
-    """Pruned search: only row groups whose statistics can contain the value."""
     started = time.perf_counter()
     info = {"file": object_key, "row_groups_total": 0, "row_groups_scanned": 0,
             "row_groups_pruned": 0, "bytes_read_mb": 0, "partial": False}
@@ -1809,8 +1645,6 @@ def _search_parquet_file(fs, object_key: str, target: str, columns, prune_column
         info["skipped"] = "no matching columns"
         return [], info
 
-    # Pruning must use the selective key column only: a secondary column such as
-    # otherNumber has a very wide min/max range and would keep every row group.
     prune = [c for c in (prune_columns or []) if c and c.lower() in lower]
     if not prune:
         prune = match_columns[:1]
@@ -1822,8 +1656,6 @@ def _search_parquet_file(fs, object_key: str, target: str, columns, prune_column
         info["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
         return [], info
 
-    # keep the download inside a sane budget: candidates are key-range ordered, so
-    # scanning the first ones is the best guess when a value is very common
     selected = []
     budget = PARQUET_MAX_BYTES
     for rg in candidates:
@@ -1836,7 +1668,6 @@ def _search_parquet_file(fs, object_key: str, target: str, columns, prune_column
     if len(candidates) > len(selected):
         info["partial"] = True
 
-    # pass 1: key columns only (a fraction of a row group) -> matching positions
     predictions = {}
     probes = {_PARQUET_POOL.submit(_probe_row_group, fs, object_key, rg, match_columns, target): rg
               for rg in selected}
@@ -1856,7 +1687,6 @@ def _search_parquet_file(fs, object_key: str, target: str, columns, prune_column
 
     rows = []
     if predictions:
-        # pass 2: full records, only for row groups that actually matched
         if PARQUET_COLUMNS == "all":
             read_deadline = started + PARQUET_BUDGET_SECONDS
             fetches = {_PARQUET_POOL.submit(_read_rows_at, fs, object_key, rg, positions, read_deadline): rg
@@ -1884,7 +1714,6 @@ def _search_parquet_file(fs, object_key: str, target: str, columns, prune_column
 
 
 def _dataset_accepts(dataset_name: str, target: str) -> bool:
-    """Cheap applicability check so an e-mail never triggers a 100 GB phone scan."""
     if "@" in target:
         return dataset_name == "userdata_email"
     if target.isdigit():
@@ -1893,7 +1722,6 @@ def _dataset_accepts(dataset_name: str, target: str) -> bool:
 
 
 def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, target: str):
-    """Search every file of a dataset in parallel, pruning whole files by range."""
     keys = dataset_config["keys"]
     columns = dataset_config.get("match_columns") or dataset_config["search_columns"]
     stats = {"dataset": dataset_name, "files_total": len(keys), "files_searched": 0,
@@ -1903,8 +1731,6 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
         stats["skipped"] = "value does not belong to this dataset"
         return rows, stats, errors
 
-    # whole-file pruning: the files are key ordered, so most can be dropped with
-    # the global min/max taken from their footer alone.
     range_column = dataset_config.get("range_column")
     per_file = {}
     for key in keys:
@@ -1949,9 +1775,7 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
         futures[_PARQUET_TASK_POOL.submit(_search_parquet_file, fs, key, target, columns, prune_columns)] = key
 
     try:
-        pq_iterator = concurrent.futures.as_completed(
-            futures, timeout=PARQUET_BUDGET_SECONDS + 15)
-        for future in pq_iterator:
+        for future in concurrent.futures.as_completed(futures, timeout=PARQUET_BUDGET_SECONDS + 15):
             key = futures[future]
             try:
                 matched, info = future.result()
@@ -1979,7 +1803,6 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
     return rows, stats, errors
 
 
-# ─────────────── v5.1: pincode & village search (parquet indexes) ───────────────
 def _as_text(arr):
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -1987,8 +1810,6 @@ def _as_text(arr):
 
 
 def _read_columns_for_groups(pf, meta, rgs, columns):
-    """Read the given columns for several row groups in ONE pass, and remember
-    each group's [start, end) offset inside the returned table."""
     table = pf.read_row_groups(list(rgs), columns=list(columns), use_threads=True)
     bounds, start = [], 0
     for rg in rgs:
@@ -1999,7 +1820,6 @@ def _read_columns_for_groups(pf, meta, rgs, columns):
 
 
 def _group_positions(table, bounds, columns, matcher):
-    """Boolean matcher -> {row_group: [positions...]} (positions relative to RG)."""
     import pyarrow.compute as pc
     mask = None
     for column in columns:
@@ -2048,8 +1868,6 @@ def _village_matcher(village: str):
 
 
 def _ordered_candidate_groups(meta, column_name: str, target: str):
-    """Row groups whose stats *really* cover the target first, then the ones with
-    no usable stats (they might still hold the value). `None` = no such column."""
     names = _schema_names(meta)
     lower = {n.lower(): n for n in names}
     real = lower.get(str(column_name).lower())
@@ -2067,8 +1885,6 @@ def _ordered_candidate_groups(meta, column_name: str, target: str):
             weak.append(rg)
             continue
         if _overlaps(bounds[0], bounds[1], target):
-            # tightest [min, max] first: a group whose min == max == target is a
-            # sure hit, a group spanning 0..999999 is a coin toss
             try:
                 if isinstance(bounds[0], (int, float)) and isinstance(bounds[1], (int, float)):
                     span = float(bounds[1]) - float(bounds[0])
@@ -2082,9 +1898,6 @@ def _ordered_candidate_groups(meta, column_name: str, target: str):
 
 
 def _search_pincode_dataset(fs, dataset_names, pincode: str, limit: int):
-    """pincode column parquet index me hota hai (idx_phone / idx_aadhar), row-group
-    statistics se pruning hoti hai — sirf wahi row groups padhe jate hain jinke
-    [min, max] me ye pincode ho sakta hai."""
     started = time.perf_counter()
     deadline = started + PINCODE_BUDGET_SECONDS
     stats = {"mode": "pincode", "value": pincode, "datasets": list(dataset_names),
@@ -2159,11 +1972,6 @@ def _search_village_dataset(fs, dataset_names, village: str, limit: int,
                             pincode: str | None = None,
                             district: str | None = None,
                             state: str | None = None):
-    """Village ka koi alag column nahi hai — naam `town` / `district` / `state`
-    aur `address` text me hota hai. Pehle sasti columns (town/district/state) sab
-    candidate row groups par padhi jati hain, phir thoda sa address column
-    (VILLAGE_ADDRESS_ROW_GROUPS) — kyunki address ~40 MB per row group hota hai.
-    """
     started = time.perf_counter()
     deadline = started + VILLAGE_BUDGET_SECONDS
     stats = {"mode": "village", "value": village, "datasets": list(dataset_names),
@@ -2183,7 +1991,6 @@ def _search_village_dataset(fs, dataset_names, village: str, limit: int,
                 stats["partial"] = True
                 break
             stats["files_total"] += 1
-            # per-file address budget: address ~40 MB per row group
             address_budget = [VILLAGE_ADDRESS_ROW_GROUPS]
             try:
                 meta = _parquet_meta(fs, object_key)
@@ -2198,7 +2005,6 @@ def _search_village_dataset(fs, dataset_names, village: str, limit: int,
                 stats["files_skipped"] += 1
                 continue
 
-            # candidate pruning: pincode / district / state ke stats se
             candidates = None
             for prune_col, prune_val in (("pincode", pincode), ("district", district), ("state", state)):
                 if prune_val and prune_col in lower:
@@ -2277,12 +2083,6 @@ def _parquet_file_info(fs, object_key: str, client=None):
 
 
 def _strict_aadhar_filter(rows: list, target: str) -> list:
-    """Sirf wahi rows jo *is* aadhar se match karti hain.
-
-    v5.0 me sirf ID_FIELD_NAMES (id / aadhar / aadhar_number ...) dekhe jate the,
-    isliye parquet ka `aadharNumber` (camelCase) kabhi match nahi hota tha aur
-    saari parquet rows chup-chaap gir jaati thi. Ab normalized key compare hota hai.
-    """
     out = []
     target_digits = re.sub(r"\D", "", target)
     if not target_digits:
@@ -2331,14 +2131,7 @@ def _cache_key(request: Request) -> str:
 def _respond(request: Request, response: Response, payload: dict):
     key = _cache_key(request)
     started = time.perf_counter()
-    # A failed page read is not "no records found". Report it as an upstream error
-    # and keep it out of the cache, so the caller retries instead of believing the
-    # record does not exist.
     if payload.get("errors") and not payload.get("data"):
-        # A timeout is not a storage outage: the query was simply too broad to
-        # finish inside its budget. Answer 200 with an explicit timeout status so
-        # clients can tell the two apart (and so a demo of the API doesn't look
-        # like the backend is down).
         errs = payload["errors"]
         if errs and all(isinstance(e, dict) and e.get("error") == "timeout" for e in errs):
             payload["status"] = "timeout"
@@ -2377,17 +2170,12 @@ def _by_source(rows: list):
     return {s: len(r) for s, r in grouped.items()}
 
 
-# ─────────────────────────── APP ───────────────────────────
-lifespan_state = {}
-
-
+# ─────────────────────────── PREWARM / KEEPALIVE ───────────────────────────
 def _prewarm():
-    """Populate caches in the background so the first real request is not slow."""
     started = time.perf_counter()
     try:
         client = s3_client()
         fs = _s3fs_filesystem()
-        # 1. storage reachable + connection pool warm
         futures = [_IO_POOL.submit(client.head_object, Bucket=BUCKET_NAME, Key=cfg["object_key"])
                    for cfg in SQLITE_DATABASES.values()]
         for future in futures:
@@ -2395,7 +2183,6 @@ def _prewarm():
                 future.result()
             except Exception as exc:
                 logger.warning("prewarm head failed: %s", exc)
-        # 2. SQLite schema + db context (both databases in parallel)
         context_futures = [_IO_POOL.submit(_db_context_cached, client, name, cfg)
                            for name, cfg in SQLITE_DATABASES.items()]
         for future in context_futures:
@@ -2403,12 +2190,11 @@ def _prewarm():
                 future.result()
             except Exception as exc:
                 logger.warning("prewarm db context failed: %s", exc)
-        # 3. parquet footers (cheap, enables instant row-group pruning)
         for config in PARQUET_DATASETS.values():
             for key in config["keys"]:
                 _PARQUET_POOL.submit(_safe_parquet_meta, fs, key)
         logger.info("prewarm done in %.2fs", time.perf_counter() - started)
-    except Exception as exc:                     # never block startup
+    except Exception as exc:
         logger.warning("prewarm skipped: %s", exc)
 
 
@@ -2424,7 +2210,7 @@ def _keepalive_loop():
         time.sleep(max(60, KEEPALIVE_INTERVAL))
         try:
             client = s3_client()
-            client.head_object(Bucket=BUCKET_NAME, Key=OBJECT_KEY)
+            client.head_object(Bucket=BUCKET_NAME, Key=SQLITE_DATABASES["users_data.db"]["object_key"])
             for name, cfg in SQLITE_DATABASES.items():
                 try:
                     _db_context_cached(client, name, cfg)
@@ -2432,9 +2218,6 @@ def _keepalive_loop():
                     pass
         except Exception as exc:
             logger.debug("keepalive failed: %s", exc)
-
-
-from contextlib import asynccontextmanager
 
 
 @asynccontextmanager
@@ -2448,7 +2231,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="AllIndiaDB Bucket API",
     description="Private, read-only multi-source lookup API (SQLite + Parquet) — pruned row groups, batched page reads.",
-    version="5.1.0",
+    version="5.2.0",
     lifespan=lifespan,
     default_response_class=_DefaultResponse,
 )
@@ -2459,20 +2242,20 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 def home():
     return {
         "name": "AllIndiaDB Bucket API",
-        "version": "5.1.0",
+        "version": "5.2.0",
         "mode": "render optimised: shared client, batched page reads, row-group pruning, result cache",
         "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": {k: v["keys"] for k, v in PARQUET_DATASETS.items()},
         "endpoints": {
             "dashboard": "/dashboard", "docs": "/docs", "health": "/health", "ping": "/ping",
-            "lookup": "/db/lookup?number=9876543210  (number + alt + alt-only — SAB ek hi response me)",
-            "lookup_aadhar_records": "/db/lookup-aadhar-records?aadhar=123456789012  (id + aadhar unified, strict same-aadhar + matched numbers, no alt)",
-            "lookup_full": "/db/lookup-full?number=9876543210  (number/alt/aadhar/email graph)",
-            "lookup_email": "/db/lookup-email?email=x@y.com  (parquet + sqlite email index)",
-            "lookup_pincode": "/db/lookup-pincode?pincode=110001  (pincode se saare records)",
-            "lookup_village": "/db/lookup-village?village=rampur&district=&state=&pincode=  (village search)",
-            "lookup_all": "/db/lookup-all?value=X  (EVERYTHING — type=auto|number|aadhar|email|pincode|village)",
+            "lookup": "/db/lookup?number=9876543210",
+            "lookup_aadhar_records": "/db/lookup-aadhar-records?aadhar=123456789012",
+            "lookup_full": "/db/lookup-full?number=9876543210",
+            "lookup_email": "/db/lookup-email?email=x@y.com",
+            "lookup_pincode": "/db/lookup-pincode?pincode=110001",
+            "lookup_village": "/db/lookup-village?village=rampur&district=&state=&pincode=",
+            "lookup_all": "/db/lookup-all?value=X  (type=auto|number|aadhar|email|pincode|village)",
             "parquet_list": "/db/parquet/list",
         },
         "auth": "All /db/* require X-API-Key header",
@@ -2493,7 +2276,7 @@ def health():
     with _RESULT_CACHE_LOCK:
         cache_stats["result_cache_entries"] = len(_RESULT_CACHE)
     return {
-        "status": "ok", "version": "5.1.0", "bucket": BUCKET_NAME,
+        "status": "ok", "version": "5.2.0", "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": list(PARQUET_DATASETS.keys()),
         "cache": cache_stats,
@@ -2525,9 +2308,9 @@ def db_inspect(x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
     client = s3_client()
     started = time.perf_counter()
-    response = client.head_object(Bucket=BUCKET_NAME, Key=OBJECT_KEY)
+    response = client.head_object(Bucket=BUCKET_NAME, Key=SQLITE_DATABASES["users_data.db"]["object_key"])
     return {
-        "bucket": BUCKET_NAME, "object_key": OBJECT_KEY,
+        "bucket": BUCKET_NAME, "object_key": SQLITE_DATABASES["users_data.db"]["object_key"],
         "size_bytes": response.get("ContentLength"),
         "last_modified": response["LastModified"].isoformat() if response.get("LastModified") else None,
         "latency_ms": round((time.perf_counter() - started) * 1000, 2),
@@ -2553,6 +2336,7 @@ def db_status(x_api_key: str | None = Header(default=None)):
             entry["table_root"] = ctx["table_root"]
             entry["index_root"] = ctx["index_root"]
             entry["columns"] = ctx["column_names"]
+            entry["id_indexes"] = [{"column": c, "root_page": r} for c, r in ctx.get("id_indexes", [])]
         except Exception as exc:
             entry["schema_error"] = str(exc)
         out[name] = entry
@@ -2573,6 +2357,7 @@ def db_info(x_api_key: str | None = Header(default=None)):
                 "table_root_page": ctx["table_root"],
                 "mobile_index_root": ctx["index_root"],
                 "alternate_indexes": [col for col, _ in ctx["alt_indexes"]],
+                "id_indexes": [{"column": c, "root_page": r} for c, r in ctx.get("id_indexes", [])],
                 "indexes": [{"name": o["name"], "root_page": o["root_page"]}
                             for o in ctx["objects"] if o["type"] == "index"],
             }
@@ -2588,9 +2373,9 @@ def db_monitor(x_api_key: str | None = Header(default=None)):
     started = time.perf_counter()
     code = None
     try:
-        head = client.head_object(Bucket=BUCKET_NAME, Key=OBJECT_KEY)
+        head = client.head_object(Bucket=BUCKET_NAME, Key=SQLITE_DATABASES["users_data.db"]["object_key"])
         found = True
-    except Exception as exc:  # noqa: BLE001 - network errors are not ClientError
+    except Exception as exc:
         head = {}
         found = False
         code = getattr(exc, "response", {}).get("Error", {}).get("Code") if hasattr(exc, "response") else type(exc).__name__
@@ -2603,7 +2388,8 @@ def db_monitor(x_api_key: str | None = Header(default=None)):
     with _PARQUET_META_LOCK:
         meta_entries = len(_PARQUET_META_CACHE)
     return {
-        "object_found": found, "bucket": BUCKET_NAME, "object_key": OBJECT_KEY,
+        "object_found": found, "bucket": BUCKET_NAME,
+        "object_key": SQLITE_DATABASES["users_data.db"]["object_key"],
         "size_bytes": head.get("ContentLength"),
         "last_modified": head["LastModified"].isoformat() if head.get("LastModified") else None,
         "provider_code": code,
@@ -2682,7 +2468,6 @@ _PRIMARY_PHONE_KEY_NORM = {"mobile", "phonenumber", "phone", "mobilenumber"}
 
 
 def _extract_primary_numbers(rows: list) -> list[str]:
-    """Extract unique primary phone numbers from matched rows (NEVER alt/otherNumber)."""
     seen, out = set(), []
     for row in rows:
         for key, value in row.items():
@@ -2699,13 +2484,12 @@ def _extract_primary_numbers(rows: list) -> list[str]:
 
 def _worker_primary_strict_for_aadhar(client, db_name: str, cfg: dict,
                                       numbers: list[str], target: str, deadline: float):
-    """Look up primary mobile numbers in SQLite (NO alt index) and keep ONLY rows
-    whose own Aadhar/ID matches `target`."""
     ctx = _db_context_cached(client, db_name, cfg)
     stats = _new_stats(db_name, "aadhar_primary_numbers")
     stats["_deadline"] = deadline
     matched = []
     if not numbers or ctx.get("index_root") is None:
+        stats.pop("_deadline", None)
         return matched, stats
 
     def _one(num: str):
@@ -2738,11 +2522,6 @@ def _worker_primary_strict_for_aadhar(client, db_name: str, cfg: dict,
 
 
 def _collect_strict_aadhar_records(client, fs, target: str):
-    """Fetch every record strictly matching `target` Aadhar/ID across SQLite + Parquet,
-    then also fetch full records for every primary phone number found on those matches
-    (still strictly filtered to the SAME `target` Aadhar — NO alt index, NO alt_data,
-    NO otherNumber, NO records with a different/missing Aadhar).
-    """
     deadline = time.monotonic() + max(SQLITE_BUDGET_SECONDS, AADHAR_BUDGET_SECONDS)
     results, errors, stats_all = [], [], {}
 
@@ -2769,7 +2548,6 @@ def _collect_strict_aadhar_records(client, fs, target: str):
     except Exception as exc:
         errors.append({"source": "parquet:idx_aadhar", "type": "parquet", "error": str(exc)})
 
-    # Deduplicate direct Aadhar matches across SQLite and Parquet
     seen, unique = set(), []
     for row in results:
         key = _aadhar_row_key(row)
@@ -2780,8 +2558,6 @@ def _collect_strict_aadhar_records(client, fs, target: str):
         row["matched_value"] = target
         unique.append(row)
 
-    # Step 2: Follow ONLY primary phone numbers (mobile/phoneNumber) from those
-    # matched Aadhar records, and keep ONLY records whose own Aadhar ALSO matches `target`.
     visited_numbers = set()
     pq_numbers_queried = 0
     num_stats = {
@@ -2902,7 +2678,6 @@ def _match_counts(rows: list) -> dict:
     return counts
 
 
-# ─── ENDPOINT 4: UNIFIED ID + AADHAR (STRICT, SAME AADHAR ONLY, NO ALT) ───
 @app.get("/db/lookup-aadhar-records")
 def db_lookup_aadhar_records(request: Request, response: Response,
                              aadhar: str | None = None,
@@ -3023,239 +2798,207 @@ def db_lookup_email(request: Request, response: Response, email: str,
     return _respond(request, response, payload)
 
 
-# ─── ENDPOINT 8: UNIVERSAL ───
+# ─── ENDPOINT 8: UNIVERSAL (fixed) ───
+def _detect_kind(value: str, type_hint: str | None) -> str:
+    if type_hint and type_hint.lower() in {"auto", "number", "aadhar", "email", "pincode", "village"}:
+        hint = type_hint.lower()
+        if hint != "auto":
+            return hint
+    v = (value or "").strip()
+    if "@" in v:
+        return "email"
+    if v.isdigit():
+        if len(v) == 6:
+            return "pincode"
+        if 10 <= len(v) <= 12:
+            return "aadhar"
+        return "number"
+    return "village"
+
+
 @app.get("/db/lookup-all")
-def db_lookup_all(request: Request, response: Response, value: str,
+def db_lookup_all(request: Request, response: Response, value: str | None = None,
                   type: str | None = None,
                   pincode: str | None = None,
                   district: str | None = None,
                   state: str | None = None,
                   limit: int | None = None,
                   x_api_key: str | None = Header(default=None)):
-    """EVERYTHING — ek value se poora graph.
-
-    number / alt / aadhar / email / pincode / village — jo bhi do:
-      * number ya alt  -> us number ke records + alt number ke records + unke aadhar ke saare records
-      * aadhar         -> us aadhar ke saare matching records + unke number / alt / email
-      * email          -> email ke records + unke number / alt / aadhar
-      * pincode        -> us pincode ke records
-      * village        -> us village ke records
-    """
     require_api_key(x_api_key)
-    target = value.strip()
-    if not target or len(target) > 254:
-        raise HTTPException(status_code=400, detail="Invalid search value")
-    kind = (type or "auto").strip().lower()
-    if kind == "auto":
-        if "@" in target:
-            kind = "email"
-        elif target.isdigit():
-            kind = "number"
-        else:
-            kind = "village"
-
+    raw = (value or pincode or district or state or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400,
+                            detail="Provide value= (number / aadhar / email / pincode / village) "
+                                   "or pincode= / district= / state=")
+    kind = _detect_kind(raw, type)
+    if kind == "village" and not value:
+        kind = "village"
     started = time.perf_counter()
+    budget_deadline = started + LOOKUP_ALL_BUDGET_SECONDS
     client = s3_client()
     fs = _s3fs_filesystem()
+    rows, errors, stats_all = [], [], {}
+    row_limit = max(1, min(int(limit) if limit else 500, MAX_AADHAR_ROWS))
 
-    # When caller explicitly asks for type=aadhar / aadhaar / id, return ONLY
-    # records strictly matching that Aadhar/ID — no alt, no phone/email graph.
-    if kind in ("aadhar", "aadhaar", "id"):
-        norm_target = _normalize_id_target(target)
-        if not norm_target or len(norm_target) > 32:
-            raise HTTPException(status_code=400, detail="Enter a valid Aadhar/ID up to 32 characters")
-        row_limit = MAX_AADHAR_ROWS
-        if limit and limit > 0:
-            row_limit = min(int(limit), MAX_AADHAR_ROWS)
-        unique, errors, stats_all, matched_numbers = _collect_strict_aadhar_records(client, fs, norm_target)
-        total_found = len(unique)
-        data = unique[:row_limit]
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-        payload = {
-            "status": "success" if data else "not_found",
-            "success": bool(data),
-            "message": ("All records matched for this Aadhar/ID and its primary numbers (same Aadhar only, no alt)"
-                        if data else "No records found"),
-            "mode": "aadhar_strict_all",
-            "detected_type": "aadhar",
-            "count": len(data), "total_matched": total_found,
-            "matched_numbers_count": len(matched_numbers),
-            "matched_numbers": matched_numbers,
-            "search_value": norm_target,
-            "by_match": _match_counts(data),
-            "partial": bool(total_found > len(data) or _stats_are_partial(stats_all)),
-            "timed_out": sorted(e["source"] for e in errors if e.get("error") == "timeout"),
-            "sources": _by_source(data),
-            "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
-            "data": data,
-        }
-        return _respond(request, response, payload)
-
-    results, errors, stats_all = [], [], {}
-    want_pincode = kind == "pincode" or (kind in ("number", "auto") and target.isdigit()
-                                         and 4 <= len(target) <= 9)
-    want_village = kind == "village"
-    want_pincode = want_pincode or (kind == "village" and bool(pincode))
-
-    futures = {}
-    for name, cfg in SQLITE_DATABASES.items():
-        futures[_TASK_POOL.submit(_universal_sqlite_worker, client, name, cfg, target)] = ("sqlite", name)
-    for ds_name, ds_cfg in PARQUET_DATASETS.items():
-        futures[_TASK_POOL.submit(_lookup_in_parquet_dataset, fs, ds_name, ds_cfg, target)] = ("parquet", ds_name)
-    if want_pincode:
-        futures[_TASK_POOL.submit(
-            _search_pincode_dataset, fs, PINCODE_DATASETS, target,
-            PINCODE_ROW_LIMIT if not limit else min(int(limit), PINCODE_ROW_LIMIT))] = ("pincode", "pincode")
-    if want_village:
-        futures[_TASK_POOL.submit(
-            _search_village_dataset, fs, VILLAGE_DATASETS, target,
-            VILLAGE_ROW_LIMIT if not limit else min(int(limit), VILLAGE_ROW_LIMIT),
-            pincode, district, state)] = ("village", "village")
-
-    # Never hang: take whatever finished inside the global budget, cancel the rest.
-    done, pending = concurrent.futures.wait(futures, timeout=LOOKUP_ALL_BUDGET_SECONDS)
-    for future in pending:
-        kind_tag, name = futures[future]
-        future.cancel()
-        errors.append({
-            "source": f"{kind_tag}:{name}",
-            "type": kind_tag,
-            "error": "timeout",
-            "detail": f"exceeded {LOOKUP_ALL_BUDGET_SECONDS:.0f}s budget — narrow the query "
-                      f"or hit the dedicated /db/lookup-* endpoint for this source",
-        })
-
-    for future in done:
-        kind_tag, name = futures[future]
-        key = f"{kind_tag}:{name}"
+    if kind == "email":
+        email_future = _TASK_POOL.submit(
+            _lookup_in_parquet_dataset, fs, "userdata_email",
+            PARQUET_DATASETS["userdata_email"], raw.lower())
+        sqlite_future = _TASK_POOL.submit(_run_sqlite_workers, client, _worker_email, raw.lower())
         try:
-            res = future.result()
+            pq_rows, pq_stats, pq_errs = email_future.result(
+                timeout=max(1.0, min(PARQUET_BUDGET_SECONDS, budget_deadline - time.monotonic())))
+            rows.extend(pq_rows)
+            stats_all["parquet:userdata_email"] = pq_stats
+            if pq_errs:
+                errors.extend([{"source": "parquet:userdata_email", "type": "parquet", **e} for e in pq_errs])
         except Exception as exc:
-            errors.append({"source": key, "type": kind_tag, "error": str(exc)})
+            errors.append({"source": "parquet:userdata_email", "type": "parquet", "error": str(exc)})
+        try:
+            sql_rows, sql_errs, sql_stats = sqlite_future.result(
+                timeout=max(1.0, budget_deadline - time.monotonic()))
+            rows.extend(sql_rows)
+            stats_all["sqlite"] = sql_stats
+            errors.extend(sql_errs)
+        except Exception as exc:
+            errors.append({"source": "sqlite", "type": "sqlite", "error": str(exc)})
+    elif kind == "pincode":
+        pincode_value = raw if raw.isdigit() else (pincode or raw)
+        rows, stats_p, errs_p = _search_pincode_dataset(
+            fs, PINCODE_DATASETS, pincode_value, row_limit)
+        stats_all["pincode"] = stats_p
+        errors.extend(errs_p)
+    elif kind == "village":
+        village_value = value or raw
+        rows, stats_v, errs_v = _search_village_dataset(
+            fs, VILLAGE_DATASETS, village_value, row_limit,
+            pincode=pincode, district=district, state=state)
+        stats_all["village"] = stats_v
+        errors.extend(errs_v)
+    else:
+        target = _normalize_id_target(raw)
+        # SQLite graph + Parquet idx_aadhar/idx_phone (depending on kind)
+        sqlite_future = _TASK_POOL.submit(
+            _run_sqlite_workers, client, _universal_sqlite_worker, target)
+        pq_futures = {}
+        if kind in ("aadhar", "number"):
+            pq_futures[_TASK_POOL.submit(
+                _lookup_in_parquet_dataset, fs, "idx_aadhar",
+                PARQUET_DATASETS["idx_aadhar"], target)] = "idx_aadhar"
+        if kind == "number":
+            pq_futures[_TASK_POOL.submit(
+                _lookup_in_parquet_dataset, fs, "idx_phone",
+                PARQUET_DATASETS["idx_phone"], target)] = "idx_phone"
+        try:
+            sql_rows, sql_errs, sql_stats = sqlite_future.result(
+                timeout=max(1.0, budget_deadline - time.monotonic()))
+            rows.extend(sql_rows)
+            stats_all.update(sql_stats)
+            errors.extend(sql_errs)
+        except Exception as exc:
+            errors.append({"source": "sqlite", "type": "sqlite", "error": str(exc)})
+        for fut, ds_name in pq_futures.items():
+            try:
+                pq_rows, pq_stats, pq_errs = fut.result(
+                    timeout=max(1.0, budget_deadline - time.monotonic()))
+                rows.extend(pq_rows)
+                stats_all[f"parquet:{ds_name}"] = pq_stats
+                if pq_errs:
+                    errors.extend([{"source": f"parquet:{ds_name}", "type": "parquet", **e} for e in pq_errs])
+            except Exception as exc:
+                errors.append({"source": f"parquet:{ds_name}", "type": "parquet", "error": str(exc)})
+
+    # dedupe
+    seen, uniq = set(), []
+    for row in rows:
+        key = _aadhar_row_key(row) if kind in ("aadhar", "number") else _row_identity(row)
+        if key in seen:
             continue
-        if kind_tag == "sqlite":
-            rows, stats = res
-            results.extend(rows)
-            stats_all[key] = stats
-        elif kind_tag == "parquet":
-            rows, stats, errs = res
-            _annotate_match(rows, target, overwrite=False)
-            for row in rows:
-                row.setdefault("matched_value", target)
-            results.extend(rows)
-            stats_all[key] = stats
-            if errs:
-                errors.extend([{"source": key, "type": "parquet", **e} for e in errs])
-        else:                                            # pincode / village
-            rows, stats, errs = res
-            results.extend(rows)
-            stats_all[key] = stats
-            if errs:
-                errors.extend([{"source": key, "type": kind_tag, **e} for e in errs])
-
-    # de-duplicate across sources, keep every distinct record
-    seen, unique = set(), []
-    for row in results:
-        ident = _row_identity(row)
-        if ident in seen:
-            continue
-        seen.add(ident)
-        unique.append(row)
-
-    by_match = {}
-    for row in unique:
-        label = row.get("matched_by") or "related"
-        by_match[label] = by_match.get(label, 0) + 1
-
+        seen.add(key)
+        uniq.append(row)
+    total = len(uniq)
+    data = uniq[:row_limit]
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    timed_out = sorted(e["source"] for e in errors if e.get("error") == "timeout")
     payload = {
-        "status": "success" if unique else "not_found",
-        "success": bool(unique),
-        "message": ("Records found successfully" if not timed_out else
-                    f"Partial results ({len(timed_out)} source(s) timed out)")
-                   if unique else "No records found",
+        "status": "success" if data else "not_found",
+        "success": bool(data),
+        "message": "Records found" if data else "No records found",
         "mode": "universal",
+        "search_value": raw,
         "detected_type": kind,
-        "count": len(unique), "search_value": target,
-        "by_match": by_match,
-        "partial": bool(timed_out),
-        "timed_out": timed_out,
-        "sources": _by_source(unique),
+        "count": len(data), "total_matched": total,
+        "partial": bool(total > len(data) or _stats_are_partial(stats_all)),
+        "sources": _by_source(data),
         "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
-        "data": unique,
+        "data": data,
     }
     return _respond(request, response, payload)
 
 
-# ─── ENDPOINT 9: PINCODE ───
+# ─── PINCODE ───
 @app.get("/db/lookup-pincode")
 def db_lookup_pincode(request: Request, response: Response, pincode: str,
                       limit: int | None = None,
                       x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", pincode.strip())
-    if not target or not target.isdigit() or len(target) > 9:
-        raise HTTPException(status_code=400, detail="Enter a valid pincode (digits, 3-9)")
-    row_limit = PINCODE_ROW_LIMIT
-    if limit and limit > 0:
-        row_limit = min(int(limit), PINCODE_ROW_LIMIT)
+    if not target or not target.isdigit() or len(target) > 12:
+        raise HTTPException(status_code=400, detail="Enter a numeric pincode up to 12 digits")
+    row_limit = max(1, min(int(limit) if limit else PINCODE_ROW_LIMIT, 500))
     started = time.perf_counter()
     fs = _s3fs_filesystem()
-    rows, stats, errors = _search_pincode_dataset(fs, PINCODE_DATASETS, target, row_limit)
+    rows, stats, errs = _search_pincode_dataset(fs, PINCODE_DATASETS, target, row_limit)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     payload = {
         "status": "success" if rows else "not_found",
         "success": bool(rows),
-        "message": "Records found for this pincode" if rows else "No records found",
+        "message": "Records found for pincode" if rows else "No records found",
         "mode": "pincode",
-        "count": len(rows), "search_value": target,
-        "partial": bool(stats.get("partial")),
+        "search_value": target,
+        "count": len(rows),
         "sources": _by_source(rows),
-        "stats": stats, "errors": errors, "latency_ms": elapsed_ms,
+        "errors": errs, "stats": stats, "latency_ms": elapsed_ms,
         "data": rows,
     }
     return _respond(request, response, payload)
 
 
-# ─── ENDPOINT 10: VILLAGE ───
+# ─── VILLAGE ───
 @app.get("/db/lookup-village")
-def db_lookup_village(request: Request, response: Response, village: str,
-                      pincode: str | None = None,
+def db_lookup_village(request: Request, response: Response,
+                      village: str,
                       district: str | None = None,
                       state: str | None = None,
+                      pincode: str | None = None,
                       limit: int | None = None,
                       x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
-    target = re.sub(r"\s+", " ", village.strip())
+    target = village.strip()
     if not target or len(target) > 120:
-        raise HTTPException(status_code=400, detail="Enter a village name")
-    row_limit = VILLAGE_ROW_LIMIT
-    if limit and limit > 0:
-        row_limit = min(int(limit), VILLAGE_ROW_LIMIT)
+        raise HTTPException(status_code=400, detail="Enter a village / town name up to 120 chars")
+    row_limit = max(1, min(int(limit) if limit else VILLAGE_ROW_LIMIT, 500))
     started = time.perf_counter()
     fs = _s3fs_filesystem()
-    rows, stats, errors = _search_village_dataset(
+    rows, stats, errs = _search_village_dataset(
         fs, VILLAGE_DATASETS, target, row_limit,
-        pincode=(pincode or "").strip() or None,
-        district=(district or "").strip() or None,
-        state=(state or "").strip() or None)
+        pincode=pincode, district=district, state=state)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     payload = {
         "status": "success" if rows else "not_found",
         "success": bool(rows),
-        "message": "Records found for this village" if rows else "No records found",
+        "message": "Records found for village" if rows else "No records found",
         "mode": "village",
-        "count": len(rows), "search_value": target,
-        "partial": bool(stats.get("partial")),
+        "search_value": target,
+        "filters": {"pincode": pincode, "district": district, "state": state},
+        "count": len(rows),
         "sources": _by_source(rows),
-        "stats": stats, "errors": errors, "latency_ms": elapsed_ms,
+        "errors": errs, "stats": stats, "latency_ms": elapsed_ms,
         "data": rows,
     }
     return _respond(request, response, payload)
 
 
-# ─── DASHBOARD ───
+# ─── DASHBOARD (minimal) ───
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard():
     sqlite_list = ", ".join(SQLITE_DATABASES.keys())
@@ -3268,57 +3011,32 @@ main{{max-width:1000px;margin:32px auto;padding:18px}}.top{{display:flex;justify
 h1{{margin:0;font-size:25px}}.muted{{color:#9db0c9}}.panel,.card{{background:#101f33;border:1px solid #263b56;border-radius:16px;padding:18px}}
 .panel{{margin:20px 0}}.row{{display:flex;gap:10px;flex-wrap:wrap}}input{{flex:1;min-width:220px;background:#07111f;color:white;border:1px solid #36506e;border-radius:10px;padding:14px;font-size:15px}}
 button{{background:#2385f5;color:white;border:0;border-radius:10px;padding:14px 20px;font-weight:700;cursor:pointer;font-size:15px}}
-button:disabled{{opacity:0.5;cursor:not-allowed}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}}.label{{color:#9db0c9;font-size:13px}}.value{{font-size:22px;font-weight:700;margin-top:8px;overflow-wrap:anywhere}}
 #message{{margin-top:12px;color:#9db0c9}}.ok{{color:#54e0a0}}.bad{{color:#ff8585}}
 pre{{background:#07111f;border:1px solid #263b56;border-radius:10px;padding:12px;overflow:auto;max-height:600px;font-size:12px;white-space:pre-wrap;word-break:break-word}}
-footer{{margin-top:18px;color:#8297b3;font-size:13px}}
-.search-big{{font-size:16px;padding:16px}}
 </style></head><body><main><div class="top"><div><h1>AllIndiaDB Monitor</h1><div class="muted">SQLite: {sqlite_list}<br>Parquet: {parquet_list}</div></div><button onclick="checkNow()">Refresh status</button></div>
 <section class="panel"><div class="row"><input id="key" type="password" placeholder="Enter API key (kept only in this tab)"><button onclick="saveKey()">Connect</button></div><div id="message">Enter your API key to check storage status.</div></section>
-<section class="grid">
-<div class="card"><div class="label">Connection</div><div class="value" id="connection">—</div></div>
-<div class="card"><div class="label">Bucket</div><div class="value" id="object">—</div></div>
-<div class="card"><div class="label">File size</div><div class="value" id="size">—</div></div>
-<div class="card"><div class="label">Latency</div><div class="value" id="latency">—</div></div>
-<div class="card"><div class="label">Last modified</div><div class="value" id="modified">—</div></div>
-<div class="card"><div class="label">Last checked</div><div class="value" id="checked">—</div></div>
-</section>
 <section class="panel">
-<div class="label" style="margin-bottom:10px">🔍 Universal Search — phone, alt number, Aadhar, Email, pincode ya village</div>
-<div class="row"><input id="anySearch" class="search-big" placeholder="Search anything — number, ID, aadhar, email..."><button onclick="lookupAll()" id="searchBtn">Search Everything</button></div>
+<div class="label" style="margin-bottom:10px">Universal Search — phone, ID, Aadhar, Email, Pincode, Village</div>
+<div class="row"><input id="anySearch" placeholder="Search anything..."><button onclick="lookupAll()">Search Everything</button></div>
 <pre id="lookupResult" style="margin-top:14px;display:none"></pre>
-</section>
-<footer>Read-only. SQLite = batched page range reads. Parquet = footer stats pruning + row-group reads.</footer></main>
+</section></main>
 <script>
 function saveKey(){{const k=document.getElementById('key').value.trim();if(!k){{msg('Please enter the API key.',false);return}}sessionStorage.setItem('allindiadb_api_key',k);checkNow()}}
 function msg(t,ok){{const e=document.getElementById('message');e.textContent=t;e.className=ok?'ok':'bad'}}
-function pretty(n){{if(n==null)return '—';return (n/1e9).toFixed(3)+' GB / '+(n/1073741824).toFixed(3)+' GiB'}}
 async function checkNow(){{const k=document.getElementById('key').value.trim()||sessionStorage.getItem('allindiadb_api_key');if(!k){{msg('Enter API key first.',false);return}}
 document.getElementById('key').value=k;msg('Checking…',true);
 try{{const r=await fetch('/db/monitor',{{headers:{{'X-API-Key':k}}}});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Request failed');
-document.getElementById('connection').textContent=d.object_found?'Connected':'Unavailable';
-document.getElementById('connection').className='value '+(d.object_found?'ok':'bad');
-document.getElementById('object').textContent=d.bucket||'—';document.getElementById('size').textContent=pretty(d.size_bytes);
-document.getElementById('latency').textContent=(d.request_latency_ms==null?'—':d.request_latency_ms+' ms');
-document.getElementById('modified').textContent=d.last_modified?new Date(d.last_modified).toLocaleString():'—';
-document.getElementById('checked').textContent=d.checked_at?new Date(d.checked_at).toLocaleString():'—';
-msg(d.object_found?'Storage healthy.':'Response: '+(d.provider_code||'unknown'),!!d.object_found);
-}}catch(e){{msg(e.message,false);document.getElementById('connection').textContent='Check failed';document.getElementById('connection').className='value bad'}}}}
-async function lookupAll(){{const v=document.getElementById('anySearch').value.trim();const k=sessionStorage.getItem('allindiadb_api_key');
-if(!v){{msg('Enter a value to search.',false);return}}
-if(!k){{msg('Enter API key first.',false);return}}
-const btn=document.getElementById('searchBtn');btn.disabled=true;btn.textContent='Searching...';
-const el=document.getElementById('lookupResult');el.style.display='block';el.textContent='Searching across all sources...';
-try{{const r=await fetch('/db/lookup-all?value='+encodeURIComponent(v),{{headers:{{'X-API-Key':k}}}});const d=await r.json();el.textContent=JSON.stringify(d,null,2);
-}}catch(e){{el.textContent='Error: '+e.message}}
-btn.disabled=false;btn.textContent='Search Everything';
-}}
-document.getElementById('anySearch').addEventListener('keypress',function(e){{if(e.key==='Enter')lookupAll()}});
-document.getElementById('key').value=sessionStorage.getItem('allindiadb_api_key')||'';
+msg(d.object_found?'Connected':'Unavailable',d.object_found);}}
+catch(e){{msg(e.message,false)}}}}
+async function lookupAll(){{const k=document.getElementById('key').value.trim()||sessionStorage.getItem('allindiadb_api_key');if(!k){{msg('Enter API key first.',false);return}}
+const v=document.getElementById('anySearch').value.trim();if(!v){{msg('Enter a value to search.',false);return}}
+const pre=document.getElementById('lookupResult');pre.style.display='block';pre.textContent='Searching…';
+try{{const r=await fetch('/db/lookup-all?value='+encodeURIComponent(v),{{headers:{{'X-API-Key':k}}}});const d=await r.json();pre.textContent=JSON.stringify(d,null,2);}}
+catch(e){{pre.textContent='Error: '+e.message}}}}
 </script></body></html>""")
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), workers=1)
